@@ -35,3 +35,5 @@ plugin/root.txt
 
 build_uxplay.log
 third_party/uxplay/build/
+third_party/uxplay/.git/
+third_party/uxplay/.git.vendor-tmp/
