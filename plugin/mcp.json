@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "phoneagent": {
+      "type": "stdio",
+      "command": "${CURSOR_PLUGIN_ROOT}/run.cmd",
+      "cwd": "${CURSOR_PLUGIN_ROOT}"
+    }
+  }
+}

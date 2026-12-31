@@ -1,0 +1,7 @@
+{
+  "name": "phoneagent",
+  "description": "See and drive the live iPhone through the local PhoneAgent service.",
+  "version": "0.1.0",
+  "author": { "name": "PhoneAgent" },
+  "keywords": ["iphone", "phone", "airplay", "mcp"]
+}
