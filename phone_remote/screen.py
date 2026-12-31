@@ -157,9 +157,21 @@ def find_mirror(title_part: str | None = None) -> Region:
 
 
 def phone_box(img: np.ndarray, aspect: float | None = None) -> tuple[int, int, int, int]:
+    """Return the phone picture inside a possibly letterboxed mirror frame.
+
+    `phone_aspect` is portrait height divided by width. Landscape frames use
+    the swapped ratio so a rotated phone stays landscape.
+    """
     if aspect is None:
         aspect = float(load_config().get("phone_aspect", 2.168))
     H, W = img.shape[:2]
+    if W > H:
+        # Landscape: long side / short side should match phone_aspect.
+        if W > H * aspect:
+            w = int(round(H * aspect))
+            return (W - w) // 2, 0, w, H
+        h = int(round(W / aspect))
+        return 0, (H - h) // 2, W, h
     if W * aspect > H:
         w = int(round(H / aspect))
         return (W - w) // 2, 0, w, H

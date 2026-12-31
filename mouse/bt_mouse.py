@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes this Linux (WSL) machine show up to your iPhone as a Bluetooth mouse.
+"""Makes this Linux (WSL) machine show up to your iPhone as a Bluetooth keyboard and mouse.
 
 Runs inside WSL as root, with the PC's Bluetooth chip handed over by usbipd.
 Windows programs control the pointer by sending one-line commands to
@@ -11,6 +11,12 @@ Windows programs control the pointer by sending one-line commands to
     down / up / click   press, release, or press+release the left button
     scroll N            wheel (positive = up)
     pace STEP MS        step size and pause per step used by move (default 8, 8)
+    touch X Y TIP       finger contact at 0..10000, TIP 1 down or 0 up
+    lift                lift the finger at its last position
+    caps                "touch" when this device can send finger contacts
+    type TEXT           type TEXT with the US keyboard layout
+    key NAME            press and release one key, such as enter or a
+    host                Bluetooth address of the connected phone, or none
     quit                stop this program
 
 Every command answers one line: "ok", a status word, or "err <reason>".
@@ -34,6 +40,10 @@ import dbus.service
 from gi.repository import GLib
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from hidkeys import named_stroke, strokes_for
+
 STATE = HERE / "state.json"
 FW_CACHE = HERE / "firmware"
 CMD_PORT = 7777
@@ -41,13 +51,32 @@ NAME = "Phone Mouse"
 PSM_CTRL, PSM_INTR = 17, 19
 FW_URL = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/"
 
-# A plain 3-button mouse with a wheel (also valid as a "boot" mouse report).
+# Combined keyboard (report 1), mouse (report 2), and two-finger touch screen
+# (report 3). The phone caches the old descriptor, so it has to forget this
+# device and pair again. Touch contacts use 0..10000 across the portrait screen.
+# iOS delivers those contacts as finger touches when Accessibility Zoom is on.
+# The mouse collection is only for wheel ticks at the crosshair.
+AXIS_MAX = 10000
+TOUCH_REPORT_ID = 3
 HID_DESCRIPTOR = (
-    "05010902a1010901a100"                # Generic Desktop / Mouse / Pointer / Physical
-    "05091901290315002501950375018102"    # 3 buttons
-    "950175058103"                        # 5 bits padding
-    "05010930093109381581257f750895038106"  # X, Y, wheel: -127..127, relative
+    "05010906a1018501"                    # keyboard, report id 1
+    "050719e029e715002501750195088102"    # modifier keys
+    "950175088101"                        # reserved
+    "95067508150025650507190029658100"    # six key slots
+    "c0"
+    "05010902a10185020901a100"            # mouse, report id 2
+    "05091901290315002501950375018102"
+    "950175058103"
+    "05010930093109381581257f750895038106"
     "c0c0"
+    "050d0904a1018503"                    # touch screen, report id 3
+    "050d0922a102094215002501750195018102"
+    "750795018103095175089501150026ff008102"
+    "05010930150026102775109501810209318102c0"
+    "050d0922a102094215002501750195018102"
+    "750795018103095175089501150026ff008102"
+    "05010930150026102775109501810209318102c0"
+    "050d095415002502750895018102c0"
 )
 
 SDP_RECORD = f"""<?xml version="1.0" encoding="UTF-8" ?>
@@ -69,7 +98,7 @@ SDP_RECORD = f"""<?xml version="1.0" encoding="UTF-8" ?>
     <sequence><uuid value="0x0011"/></sequence>
   </sequence></sequence></attribute>
   <attribute id="0x0100"><text value="{NAME}"/></attribute>
-  <attribute id="0x0101"><text value="Bluetooth mouse"/></attribute>
+  <attribute id="0x0101"><text value="Bluetooth keyboard"/></attribute>
   <attribute id="0x0102"><text value="phone-mouse"/></attribute>
   <attribute id="0x0200"><uint16 value="0x0100"/></attribute>
   <attribute id="0x0201"><uint16 value="0x0111"/></attribute>
@@ -279,6 +308,10 @@ class Mouse:
         self.buttons = 0
         self.adapter_ready = False
         self.step, self.pause = 8, 0.008
+        self.touch_x = 0
+        self.touch_y = 0
+        self.touch_down = False
+        self._touch_report = bytes(13)
 
     # --- connection
     @property
@@ -386,7 +419,13 @@ class Mouse:
                 if kind in (0x5, 0x7, 0x9):                    # SET_REPORT / SET_PROTOCOL / SET_IDLE
                     ctrl.send(b"\x00")
                 elif kind == 0x4:                              # GET_REPORT
-                    ctrl.send(bytes([0xA1, self.buttons, 0, 0, 0]))
+                    report_id = msg[1] if len(msg) > 1 else 2
+                    if report_id == 1:
+                        ctrl.send(bytes([0xA1, 1, 0, 0, 0, 0, 0, 0, 0, 0]))
+                    elif report_id == TOUCH_REPORT_ID:
+                        ctrl.send(bytes([0xA1, TOUCH_REPORT_ID]) + self._touch_report)
+                    else:
+                        ctrl.send(bytes([0xA1, 2, self.buttons, 0, 0, 0]))
                 elif kind == 0x6:                              # GET_PROTOCOL
                     ctrl.send(b"\xa0\x01")
                 elif kind == 0x8:                              # GET_IDLE
@@ -402,7 +441,7 @@ class Mouse:
         if intr is None:
             raise ConnectionError("iPhone not connected")
         try:
-            intr.send(bytes([0xA1, self.buttons & 7, dx & 0xFF, dy & 0xFF, wheel & 0xFF]))
+            intr.send(bytes([0xA1, 2, self.buttons & 7, dx & 0xFF, dy & 0xFF, wheel & 0xFF]))
         except OSError as e:
             self.drop(str(e))
             raise ConnectionError("iPhone disconnected") from e
@@ -434,6 +473,72 @@ class Mouse:
             self._send(wheel=1 if n > 0 else -1)
             time.sleep(0.02)
 
+    def _send_raw(self, payload: bytes) -> None:
+        intr = self.intr
+        if intr is None:
+            raise ConnectionError("iPhone not connected")
+        try:
+            intr.send(payload)
+        except OSError as e:
+            self.drop(str(e))
+            raise ConnectionError("iPhone disconnected") from e
+
+    def _encode_touch(self, contacts: list[tuple[int, int, int, bool]]) -> bytes:
+        report = bytearray(13)
+        for i, (cid, x, y, tip) in enumerate(contacts[:2]):
+            x = max(0, min(AXIS_MAX, int(x)))
+            y = max(0, min(AXIS_MAX, int(y)))
+            o = i * 6
+            report[o] = 1 if tip else 0
+            report[o + 1] = cid & 0xFF
+            report[o + 2] = x & 0xFF
+            report[o + 3] = (x >> 8) & 0xFF
+            report[o + 4] = y & 0xFF
+            report[o + 5] = (y >> 8) & 0xFF
+        report[12] = len(contacts[:2])
+        return bytes(report)
+
+    def touch(self, x: int, y: int, tip: bool) -> None:
+        x = max(0, min(AXIS_MAX, int(x)))
+        y = max(0, min(AXIS_MAX, int(y)))
+        self.touch_x, self.touch_y = x, y
+        self.touch_down = bool(tip)
+        self._touch_report = self._encode_touch([(0, x, y, bool(tip))])
+        self._send_raw(bytes([0xA1, TOUCH_REPORT_ID]) + self._touch_report)
+
+    def lift(self) -> None:
+        if self.touch_down:
+            self.touch(self.touch_x, self.touch_y, False)
+            time.sleep(0.012)
+        self.touch_down = False
+        self._touch_report = self._encode_touch([])
+        self._send_raw(bytes([0xA1, TOUCH_REPORT_ID]) + self._touch_report)
+
+    def _send_key(self, modifier: int, usage: int) -> None:
+        intr = self.intr
+        if intr is None:
+            raise ConnectionError("iPhone not connected")
+        keys = [usage, 0, 0, 0, 0, 0] if usage else [0, 0, 0, 0, 0, 0]
+        try:
+            intr.send(bytes([0xA1, 1, modifier & 0xFF, 0, *keys]))
+        except OSError as e:
+            self.drop(str(e))
+            raise ConnectionError("iPhone disconnected") from e
+
+    def tap_key(self, modifier: int, usage: int) -> None:
+        self._send_key(modifier, usage)
+        time.sleep(0.06 if modifier else 0.02)
+        self._send_key(0, 0)
+        time.sleep(0.02)
+
+    def type_text(self, text: str) -> None:
+        for modifier, usage in strokes_for(text):
+            self.tap_key(modifier, usage)
+
+    def press_named(self, name: str) -> None:
+        modifier, usage = named_stroke(name)
+        self.tap_key(modifier, usage)
+
 
 # ------------------------------------------------------------------ commands from Windows
 def command_server(mouse: Mouse, loop: GLib.MainLoop) -> None:
@@ -445,13 +550,17 @@ def command_server(mouse: Mouse, loop: GLib.MainLoop) -> None:
     def handle(conn: socket.socket) -> None:
         f = conn.makefile("rw", encoding="utf-8", newline="\n")
         for line in f:
+            line = line.rstrip("\r\n")
             parts = line.split()
             if not parts:
                 continue
             cmd, args = parts[0].lower(), parts[1:]
+            rest = line.split(" ", 1)[1] if " " in line.rstrip("\n") else ""
             try:
                 if cmd == "status":
                     reply = mouse.status()
+                elif cmd == "host":
+                    reply = mouse.host or "none"
                 elif cmd == "move":
                     mouse.move(int(args[0]), int(args[1]),
                                int(args[2]) if len(args) > 2 else None,
@@ -467,8 +576,20 @@ def command_server(mouse: Mouse, loop: GLib.MainLoop) -> None:
                     mouse.button(True); time.sleep(0.05); mouse.button(False); reply = "ok"
                 elif cmd == "scroll":
                     mouse.scroll(int(args[0])); reply = "ok"
+                elif cmd == "touch":
+                    mouse.touch(int(args[0]), int(args[1]), bool(int(args[2]))); reply = "ok"
+                elif cmd == "lift":
+                    mouse.lift(); reply = "ok"
+                elif cmd == "caps":
+                    reply = "touch"
                 elif cmd == "pace":
                     mouse.step, mouse.pause = int(args[0]), float(args[1]) / 1000; reply = "ok"
+                elif cmd == "type":
+                    mouse.type_text(rest)
+                    reply = "ok"
+                elif cmd == "key":
+                    mouse.press_named(rest.strip())
+                    reply = "ok"
                 elif cmd == "quit":
                     f.write("ok\n"); f.flush()
                     GLib.idle_add(loop.quit)
@@ -511,7 +632,7 @@ def setup_adapter(bus, mouse: Mouse, agent_path: str, profile_path: str) -> None
         except dbus.DBusException as e:
             log(f"  powering on ... ({e.get_dbus_message()})")
             time.sleep(1.5)
-    sh("btmgmt", "--index", adapter.rsplit("hci", 1)[-1], "class", "5", "128")  # peripheral / pointing device
+    sh("btmgmt", "--index", adapter.rsplit("hci", 1)[-1], "class", "5", "192")  # peripheral / keyboard and pointer
     for key, val in (("Alias", dbus.String(NAME)), ("DiscoverableTimeout", dbus.UInt32(0)),
                      ("PairableTimeout", dbus.UInt32(0)), ("Pairable", dbus.Boolean(True)),
                      ("Discoverable", dbus.Boolean(True))):

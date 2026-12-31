@@ -75,7 +75,12 @@ function Start-UxPlay {
     }
     $bat = Join-Path $Here 'run_uxplay.bat'
     Write-Host "Starting AirPlay receiver as '$airplayName'..." -ForegroundColor Cyan
-    Start-Process -FilePath $bat -ArgumentList @($airplayName, $msysShell, $videoSink) -WindowStyle Minimized
+    $framePort = '5004'
+    if (Test-Path $configPath) {
+        $cfg2 = Get-Content $configPath -Raw | ConvertFrom-Json
+        if ($cfg2.frame_port) { $framePort = [string]$cfg2.frame_port }
+    }
+    Start-Process -FilePath $bat -ArgumentList @($airplayName, $msysShell, $videoSink, $framePort) -WindowStyle Minimized
     return $true
 }
 
@@ -88,12 +93,12 @@ $st = Test-Mouse
 if (-not $st) {
     Write-Host "Phone mouse is not running on :7777." -ForegroundColor Yellow
     Write-Host "Starting it from: $mouseDir"
-    $bat = Join-Path $mouseDir 'Start phone mouse.bat'
-    if (-not (Test-Path $bat)) {
-        Write-Host "Missing $bat" -ForegroundColor Red
+    $mouseStart = Join-Path $mouseDir 'start.ps1'
+    if (-not (Test-Path $mouseStart)) {
+        Write-Host "Missing $mouseStart" -ForegroundColor Red
         exit 1
     }
-    Start-Process -FilePath $bat
+    Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mouseStart, '-NoWait') -WindowStyle Minimized
     Write-Host "Waiting for phone mouse (pair/reconnect iPhone if needed)..."
     $t = 0
     while (-not (Test-Mouse) -and $t -lt 120) { Start-Sleep 2; $t += 2 }
@@ -139,6 +144,6 @@ if ($Calibrate) {
 
 Write-Host ""
 Write-Host "Agent running. Mirror to '$airplayName', then leave this window open." -ForegroundColor Cyan
-Write-Host "Window match: '$mirrorTitle' (change mirror_title in config.json if shots miss)."
-Write-Host "Write data\remote\cmd.txt ; shots land in data\remote\shot.png"
+Write-Host "The control page opens in the browser. Click the phone picture to tap."
+Write-Host "After this keyboard update, forget Phone Mouse on the iPhone and pair it again."
 & $venvPy -m phone_remote --title $mirrorTitle agent

@@ -68,7 +68,7 @@ function Send-Mouse($cmd, $timeoutMs = 3000) {
 function Copy-ToLinux {
     # Copies the Linux half (bt_mouse.py, main.conf) into Ubuntu, fixing Windows line endings.
     $src = Linux-Path $Here
-    In-Linux "mkdir -p /opt/phone-mouse && for f in bt_mouse.py main.conf; do tr -d '\r' < '$src'/`$f > /opt/phone-mouse/`$f || exit 1; done" | Out-Host
+    In-Linux "mkdir -p /opt/phone-mouse && for f in bt_mouse.py hidkeys.py main.conf; do tr -d '\r' < '$src'/`$f > /opt/phone-mouse/`$f || exit 1; done" | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "Couldn't copy the mouse program into Linux (from $src)."; return $false }
     return $true
 }

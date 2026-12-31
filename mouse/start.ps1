@@ -1,5 +1,6 @@
 # Starts the phone mouse: runs bt_mouse.py in Ubuntu, hands it the Bluetooth chip,
 # and waits for the iPhone to pair/connect.
+param([switch]$NoWait, [switch]$Hidden)
 . (Join-Path $PSScriptRoot 'common.ps1')
 Refresh-Path
 
@@ -25,10 +26,14 @@ if ($bt.State -notmatch 'forced|Attached') {
 }
 
 # 1. The Linux half, in its own window (closing that window stops the mouse).
+[void](Copy-ToLinux)
 if (Send-Mouse 'status') { Ok 'The mouse program is already running' } else {
-    [void](Copy-ToLinux)
-    Info 'Opening the mouse program window (leave it open)...'
-    Start-Process wsl -ArgumentList "-d $Distro -u root -e bash -c `"python3 /opt/phone-mouse/bt_mouse.py; read -p 'Mouse stopped. Press Enter to close. '`""
+    if ($Hidden) {
+        Start-Process wsl -WindowStyle Hidden -ArgumentList "-d $Distro -u root -e python3 /opt/phone-mouse/bt_mouse.py"
+    } else {
+        Info 'Opening the mouse program window (leave it open)...'
+        Start-Process wsl -ArgumentList "-d $Distro -u root -e bash -c `"python3 /opt/phone-mouse/bt_mouse.py; read -p 'Mouse stopped. Press Enter to close. '`""
+    }
     $t = 0
     while (-not (Send-Mouse 'status') -and $t -lt 40) { Start-Sleep 1; $t++ }
     if (-not (Send-Mouse 'status')) {
@@ -142,4 +147,4 @@ if ($st -ne 'connected') {
 }
 Ok 'iPhone connected. You should see a round pointer on the phone.'
 Info 'Run "Test mouse.bat" to move it around.'
-WaitEnter 'Press Enter to close this window (the mouse keeps running)'
+if (-not $NoWait) { WaitEnter 'Press Enter to close this window (the mouse keeps running)' }

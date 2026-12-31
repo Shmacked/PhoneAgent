@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import math
 import socket
+import threading
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Callable
 
 import cv2
@@ -23,6 +25,7 @@ POINTER_FILE = DATA / "pointer.json"
 PACE = 16
 ON_TARGET = 0.012
 SETTLE = 0.6          # seconds for the mirror to show a pointer move (calibration: be patient)
+TOUCH_AXIS = 10000    # digitizer coordinates covering the portrait phone screen
 
 
 class MouseError(RuntimeError):
@@ -57,10 +60,21 @@ def reports(dx: int, dy: int, pace: int) -> tuple[int, int]:
     return max(1, -(-big // step)), step
 
 
-def load_calibration() -> Calibration:
+def calibration_path(host: str | None, width: int | None, height: int | None) -> Path:
+    if host and width and height:
+        safe = "".join(ch for ch in host if ch.isalnum())
+        if safe:
+            return DATA / "cal" / f"{safe}_{int(width)}x{int(height)}.json"
+    return CAL_FILE
+
+
+def load_calibration(path: Path | None = None) -> Calibration:
+    target = path or CAL_FILE
     try:
-        return Calibration(**json.loads(CAL_FILE.read_text(encoding="utf-8")))
+        return Calibration(**json.loads(target.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
+        if target != CAL_FILE:
+            return load_calibration(CAL_FILE)
         return Calibration()
 
 
@@ -75,12 +89,57 @@ class PhoneMouse:
         self.sock: socket.socket | None = None
         self.file = None
         self.cal = load_calibration()
+        self.cal_host: str | None = None
+        self.cal_size: tuple[int, int] | None = None
         self.last: tuple[float, float] | None = None
+        self.mouse_at: tuple[float, float] | None = None
+        self.seen: tuple[float, float] | None = None
+        self.shown: tuple[float, float] | None = None
         self.since_home = 0
         self.log: Callable[[str], None] = lambda _msg: None
         self.lag = 0.35
+        self._touch: bool | None = None
+        self._wheel_parked = False
+        self._follow_target: tuple[float, float] | None = None
         self._misses_saved = 0
+        self._pos_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._follow_stop = threading.Event()
+        self._follow: threading.Thread | None = None
+        self._lock_pos: tuple[float, float] | None = None
         self._load_pos()
+        self.shown = self.last
+        self._lock_pos = self.last
+
+    @property
+    def mark(self) -> tuple[float, float] | None:
+        """Where the pointer ring should sit: the live pointer, then the last sighting."""
+        with self._pos_lock:
+            if self.shown is not None:
+                return self.shown
+            return self.seen
+
+    def _set_shown(self, pos: tuple[float, float] | None) -> None:
+        with self._pos_lock:
+            self.shown = pos
+
+    def _set_lock(self, pos: tuple[float, float] | None) -> None:
+        with self._pos_lock:
+            self._lock_pos = pos
+            if pos is not None:
+                self.shown = pos
+
+    def _note_seen(self, pos: tuple[float, float] | None) -> None:
+        self.seen = pos
+        if pos is not None:
+            self._set_lock(pos)
+
+    def start_follow(self, grab: Callable[[], np.ndarray]) -> None:
+        """The ring follows commanded mouse motion. Vision confirms the pointer on a tap."""
+        return
+
+    def stop_follow(self) -> None:
+        self._follow_stop.set()
 
     def _load_pos(self) -> None:
         try:
@@ -110,30 +169,31 @@ class PhoneMouse:
             pass
 
     def cmd(self, line: str, timeout: float = 30, forget_on_drop: bool = False) -> str:
-        for attempt in (1, 2):
-            try:
-                if self.sock is None:
-                    self.sock = socket.create_connection(self.addr, timeout=2)
-                    self.file = self.sock.makefile("rw", encoding="utf-8", newline="\n")
-                self.sock.settimeout(timeout)
-                self.file.write(line + "\n")
-                self.file.flush()
-                ans = self.file.readline().strip()
-                if not ans:
-                    raise OSError("connection closed")
-                if ans.startswith("err"):
-                    raise MouseError(ans[4:] or "error")
-                return ans
-            except OSError:
-                self.close()
-                if forget_on_drop:
-                    self._clear_pos()
-                if attempt == 2:
-                    raise MouseError(
-                        "Phone mouse is not running. Start it with "
-                        f'"Start phone mouse.bat" in {mouse_dir()}.'
-                    )
-        return ""
+        with self._cmd_lock:
+            for attempt in (1, 2):
+                try:
+                    if self.sock is None:
+                        self.sock = socket.create_connection(self.addr, timeout=2)
+                        self.file = self.sock.makefile("rw", encoding="utf-8", newline="\n")
+                    self.sock.settimeout(timeout)
+                    self.file.write(line + "\n")
+                    self.file.flush()
+                    ans = self.file.readline().strip()
+                    if not ans:
+                        raise OSError("connection closed")
+                    if ans.startswith("err"):
+                        raise MouseError(ans[4:] or "error")
+                    return ans
+                except OSError:
+                    self.close()
+                    if forget_on_drop:
+                        self._clear_pos()
+                    if attempt == 2:
+                        raise MouseError(
+                            "Phone mouse is not running. Start it with "
+                            f'"Start phone mouse.bat" in {mouse_dir()}.'
+                        )
+            return ""
 
     def close(self) -> None:
         try:
@@ -149,12 +209,60 @@ class PhoneMouse:
         except MouseError:
             return "not-running"
 
+    def host(self) -> str | None:
+        try:
+            ans = self.cmd("host", timeout=3)
+        except MouseError:
+            return None
+        return None if ans in ("", "none") else ans
+
+    def use_saved_calibration(self, width: int, height: int) -> None:
+        host = self.host()
+        path = calibration_path(host, width, height)
+        loaded = load_calibration(path)
+        if loaded.ok:
+            self.cal = loaded
+            self.cal_host = host
+            self.cal_size = (width, height)
+
+    def touch_ready(self) -> bool:
+        """True when Phone Mouse can send finger contacts instead of pointer clicks."""
+        if self._touch is not None:
+            return self._touch
+        try:
+            self._touch = self.cmd("caps", timeout=3) == "touch"
+        except MouseError:
+            self._touch = False
+        return self._touch
+
+    def _axis(self, fraction: float) -> int:
+        return max(0, min(TOUCH_AXIS, round(float(fraction) * TOUCH_AXIS)))
+
+    def _touch_at(self, fx: float, fy: float, tip: bool) -> None:
+        self.cmd(f"touch {self._axis(fx)} {self._axis(fy)} {1 if tip else 0}")
+        self.last = (fx, fy)
+        self._set_lock((fx, fy))
+        self._save_pos()
+
+    def touch(self, fx: float, fy: float, tip: bool = True) -> None:
+        if not self.touch_ready():
+            raise MouseError("finger touch is not available")
+        self._touch_at(fx, fy, tip)
+
+    def lift(self) -> None:
+        if self.touch_ready():
+            self.cmd("lift")
+            return
+        self.cmd("up")
+
     def problem(self) -> str | None:
         st = self.status()
         if st == "not-running":
             return "phone mouse not running"
         if st != "connected":
             return f"iPhone not connected ({st})"
+        if self.touch_ready():
+            return None
         if not self.cal.ok:
             return "not calibrated (run Calibrate pointer.bat)"
         if self.cal.version < 6 or self.cal.pace != self.PACE:
@@ -162,8 +270,17 @@ class PhoneMouse:
         return None
 
     def home(self) -> None:
+        if self.touch_ready():
+            self.last = (0.0, 0.0)
+            self.seen = None
+            self._set_lock(self.last)
+            self.since_home = 0
+            self._save_pos()
+            return
         self.cmd("home", forget_on_drop=True)
         self.last = (self.cal.bx, self.cal.by)
+        self.seen = None
+        self._set_lock(self.last)
         self.since_home = 0
         self._save_pos()
 
@@ -172,6 +289,7 @@ class PhoneMouse:
             dx, dy = int(dx), int(dy)
             _, step = reports(dx, dy, pace or PACE)
             self.cmd(f"move {dx} {dy} {step} 8", forget_on_drop=True)
+            self._advance_shown(dx, dy, pace)
 
     def counts_for(self, fx: float, fy: float, pace: int | None = None) -> tuple[int, int]:
         if abs(fx) < 1e-9 and abs(fy) < 1e-9:
@@ -191,10 +309,31 @@ class PhoneMouse:
     def move_by(self, fx: float, fy: float, pace: int | None = None) -> None:
         self.move(*self.counts_for(fx, fy, pace), pace=pace)
 
+    def _advance_shown(self, dx: int, dy: int, pace: int | None = None) -> None:
+        """Slide the ring with a commanded move, before the next sighting."""
+        if not self.cal.ok:
+            return
+        base = self.mark
+        if base is None:
+            return
+        tx, ty = self.travel(dx, dy, pace)
+        gx, gy = self.gain_xy
+        nxt = (
+            min(1.0, max(0.0, base[0] + tx * gx)),
+            min(1.0, max(0.0, base[1] + ty * gy)),
+        )
+        self._set_lock(nxt)
+
     def _grab_phone(self) -> np.ndarray:
+        from .frames import latest_phone
         from .screen import find_mirror, grab
 
-        return grab(find_mirror(load_config().get("mirror_title")), phone=True)
+        image = latest_phone()
+        if image is None:
+            image = grab(find_mirror(load_config().get("mirror_title")), phone=True)
+        if self.cal_size != (image.shape[1], image.shape[0]):
+            self.use_saved_calibration(image.shape[1], image.shape[0])
+        return image
 
     def _goto_open(self, fx: float, fy: float, from_corner: bool = False) -> None:
         """Move to a fraction. Uses the last known spot, or the corner when that spot is unknown."""
@@ -214,11 +353,12 @@ class PhoneMouse:
         """Look at the mirror and finish the move so the pointer is actually on (fx, fy)."""
         grab = self._grab_phone
         recovered = False
-        for attempt in range(3):
+        for attempt in range(5):
             radius = 0.18 if attempt == 0 else 0.4
             sign = 0.06 if fx < 0.5 else -0.06
             seen = self._see((fx, fy), self.counts_for(sign, 0.0), grab, radius=radius)
             if seen is None:
+                self._note_seen(None)
                 if recovered:
                     raise MouseError(
                         "Could not see the pointer. Turn AssistiveTouch on, keep the pointer "
@@ -228,22 +368,56 @@ class PhoneMouse:
                 self._goto_open(fx, fy, from_corner=True)
                 recovered = True
                 continue
+            self._note_seen(seen)
             ex, ey = fx - seen[0], fy - seen[1]
-            if abs(ex) < ON_TARGET and abs(ey) < ON_TARGET:
-                self.last = (fx, fy)
+            if self._on_target(fx, fy, seen):
+                self.last = seen
                 self._save_pos()
-                self.log(f"pointer on target ({fx:.3f},{fy:.3f})")
+                self.log(f"pointer on target ({seen[0]:.3f},{seen[1]:.3f})")
                 return
             gx, gy = self.gain_xy
             self.log(f"pointer at ({seen[0]:.3f},{seen[1]:.3f}), correcting ({ex:+.3f},{ey:+.3f})")
             print(f"pointer off by ({ex:+.3f},{ey:+.3f}), correcting", flush=True)
             self.move_by(ex / gx, ey / gy)
+            self.seen = None
             self.last = (fx, fy)
             self._save_pos()
-            if max(abs(ex), abs(ey)) < 0.05:
-                return
+        landed = self._see((fx, fy), self.counts_for(0.06 if fx < 0.5 else -0.06, 0.0), grab, radius=0.4)
+        self._note_seen(landed)
+        if landed is None:
+            raise MouseError(
+                "Could not see the pointer. Turn AssistiveTouch on, keep the pointer "
+                "visible, and hold the phone still."
+            )
+        self.last = landed
+        self._save_pos()
+        if not self._on_target(fx, fy, landed):
+            raise MouseError(
+                f"The pointer stopped at ({landed[0]:.3f},{landed[1]:.3f}), "
+                f"not on ({fx:.3f},{fy:.3f}). The click was not sent."
+            )
+
+    def _on_target(self, fx: float, fy: float, seen: tuple[float, float] | None = None) -> bool:
+        point = self.seen if seen is None else seen
+        if point is None:
+            return False
+        return abs(point[0] - fx) < ON_TARGET and abs(point[1] - fy) < ON_TARGET
+
+    def _require_on_target(self, fx: float, fy: float) -> None:
+        if not self._on_target(fx, fy):
+            seen = self.seen
+            where = "unknown" if seen is None else f"({seen[0]:.3f},{seen[1]:.3f})"
+            raise MouseError(
+                f"The pointer is at {where}, not on ({fx:.3f},{fy:.3f}). The click was not sent."
+            )
 
     def goto(self, fx: float, fy: float, from_corner: bool = False, check: bool = True) -> None:
+        if self.touch_ready():
+            self.last = (fx, fy)
+            self.seen = (fx, fy)
+            self._set_lock((fx, fy))
+            self._save_pos()
+            return
         if not self.cal.ok:
             raise MouseError("not calibrated")
         self._goto_open(fx, fy, from_corner=from_corner)
@@ -251,14 +425,44 @@ class PhoneMouse:
             self._correct_to(fx, fy)
 
     def tap(self, fx: float, fy: float, hold: float = 0.08, settle: float = 0.2) -> None:
+        if self.touch_ready():
+            self.goto(fx, fy)
+            self._touch_at(fx, fy, True)
+            deadline = time.monotonic() + max(hold, 0.05)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.08, remaining))
+                if time.monotonic() < deadline:
+                    self._touch_at(fx, fy, True)
+            self.cmd("lift")
+            return
         self.goto(fx, fy)
+        self._require_on_target(fx, fy)
         time.sleep(settle)
         self.cmd("down")
         time.sleep(hold)
         self.cmd("up")
 
     def drag(self, x0: float, y0: float, x1: float, y1: float, secs: float = 0.5) -> None:
+        if self.touch_ready():
+            secs = max(0.12, float(secs))
+            steps = max(2, int(secs / 0.016))
+            self.goto(x0, y0)
+            self._touch_at(x0, y0, True)
+            for i in range(1, steps + 1):
+                t = i / steps
+                self._touch_at(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, True)
+                time.sleep(secs / steps)
+            self.cmd("lift")
+            self.last = (x1, y1)
+            self.seen = (x1, y1)
+            self._set_lock((x1, y1))
+            self._save_pos()
+            return
         self.goto(x0, y0)
+        self._require_on_target(x0, y0)
         time.sleep(0.15)
         self.cmd("down")
         time.sleep(0.2)
@@ -270,10 +474,207 @@ class PhoneMouse:
         time.sleep(0.15)
         self.cmd("up")
         self.last = (x1, y1)
+        self.seen = None
+        self._set_shown((x1, y1))
+        self._save_pos()
+        landed = self._see((x1, y1), self.counts_for(0.06 if x1 < 0.5 else -0.06, 0.0), self._grab_phone, radius=0.4)
+        self._note_seen(landed)
+        if landed is not None:
+            self.last = landed
+            self._save_pos()
+
+    def aim_mark(self, fx: float, fy: float) -> None:
+        """Put the pointer ring on the preview crosshair. The phone mouse stays put."""
+        fx = min(1.0, max(0.0, float(fx)))
+        fy = min(1.0, max(0.0, float(fy)))
+        self.last = (fx, fy)
+        self._set_lock((fx, fy))
         self._save_pos()
 
-    def scroll(self, n: int) -> None:
-        self.cmd(f"scroll {int(n)}")
+    def follow_crosshair(self, fx: float, fy: float) -> None:
+        """Move the phone mouse to the preview crosshair. The ring stays on that spot."""
+        fx = min(1.0, max(0.0, float(fx)))
+        fy = min(1.0, max(0.0, float(fy)))
+        self.aim_mark(fx, fy)
+        self.point_pointer(fx, fy)
+        self._follow_target = (fx, fy)
+        self._set_lock((fx, fy))
+        self._wheel_parked = True
+
+    def home_pointer(self) -> None:
+        """Park the HID pointer in the corner so later moves start from a known spot."""
+        if not self.cal.ok:
+            return
+        self.cmd("up")
+        self.cmd("home", forget_on_drop=True)
+        # iOS drops the first moves if they arrive while the home shove is still settling.
+        time.sleep(1.5)
+        self.mouse_at = (self.cal.bx, self.cal.by)
+
+    def point_pointer(self, fx: float, fy: float) -> None:
+        """Move the AssistiveTouch pointer, even when taps are sent as finger contacts."""
+        fx = min(1.0, max(0.0, float(fx)))
+        fy = min(1.0, max(0.0, float(fy)))
+        self.cmd("up")
+        if not self.cal.ok:
+            self.last = (fx, fy)
+            self.seen = (fx, fy)
+            self._set_lock((fx, fy))
+            self._save_pos()
+            return
+        # Finger taps rewrite last without moving the mouse, so keep a separate pointer spot.
+        if self.mouse_at is None:
+            self.home_pointer()
+        ox, oy = self.mouse_at
+        if abs(fx - ox) < 0.004 and abs(fy - oy) < 0.004:
+            self.mouse_at = (fx, fy)
+            self.last = (fx, fy)
+            self._set_lock((fx, fy))
+            return
+        gx, gy = self.gain_xy
+        # A long jump undershoots, especially just after homing. Walk it in short steps.
+        dist = math.hypot(fx - ox, fy - oy)
+        steps = max(1, int(math.ceil(dist / 0.08)))
+        for i in range(1, steps + 1):
+            tx = ox + (fx - ox) * i / steps
+            ty = oy + (fy - oy) * i / steps
+            px = ox + (fx - ox) * (i - 1) / steps
+            py = oy + (fy - oy) * (i - 1) / steps
+            self.move_by((tx - px) / gx, (ty - py) / gy)
+            if steps > 1 and i < steps:
+                time.sleep(0.02)
+        self.mouse_at = (fx, fy)
+        self.last = (fx, fy)
+        self._set_lock((fx, fy))
+        self._save_pos()
+
+    def look_pointer(self, near: tuple[float, float] | None = None) -> tuple[float, float] | None:
+        """Find the real pointer near a point. The ring stays on the commanded spot."""
+        near = near or self.mouse_at or self.mark or self.last or (0.5, 0.5)
+        try:
+            sign = 0.06 if near[0] < 0.5 else -0.06
+            seen = self._see(near, self.counts_for(sign, 0.0), self._grab_phone, radius=0.12)
+        except Exception:
+            return None
+        if seen is None:
+            return None
+        if abs(seen[0] - near[0]) > 0.12 or abs(seen[1] - near[1]) > 0.12:
+            return None
+        self.mouse_at = seen
+        return seen
+
+    def settle_pointer(self, fx: float, fy: float) -> None:
+        """Nudge the mouse onto the commanded point so it matches the crosshairs."""
+        gx, gy = self.gain_xy
+        for _ in range(3):
+            seen = self.look_pointer((fx, fy))
+            if seen is None:
+                self._set_lock((fx, fy))
+                return
+            self.mouse_at = seen
+            if abs(seen[0] - fx) < ON_TARGET and abs(seen[1] - fy) < ON_TARGET:
+                self._set_lock((fx, fy))
+                return
+            self.move_by((fx - seen[0]) / gx, (fy - seen[1]) / gy)
+        seen = self.look_pointer((fx, fy))
+        if seen is not None:
+            self.mouse_at = seen
+        self._set_lock((fx, fy))
+
+    def settle_crosshair(self, fx: float | None = None, fy: float | None = None) -> None:
+        """Keep the ring on the crosshair after hover pauses.
+
+        Hover already walked the phone mouse to that spot. Looking for the
+        pointer shakes it, and a wrong sighting then dragged it off the
+        crosshair, so pause does not move the mouse again.
+        """
+        target = self._follow_target if fx is None or fy is None else (float(fx), float(fy))
+        if target is None:
+            return
+        self.mouse_at = target
+        self.aim_mark(target[0], target[1])
+
+    def confirm_pointer(self, near: tuple[float, float] | None = None) -> tuple[float, float] | None:
+        """Look at the picture and put the ring on the real pointer."""
+        seen = self.look_pointer(near)
+        if seen is None:
+            return None
+        self.last = seen
+        self._note_seen(seen)
+        self._save_pos()
+        return seen
+
+    def park_wheel_pointer(self, fx: float = 0.50, fy: float = 0.45) -> None:
+        """Put the HID pointer on the page once so wheel ticks land, then it can hide."""
+        if self._wheel_parked or not self.cal.ok:
+            return
+        self.point_pointer(fx, fy)
+        self._wheel_parked = True
+
+    def wheel(self, n: int, x: float | None = None, y: float | None = None) -> None:
+        """Scrolling is off. Hover still moves only the drawn ring."""
+        return
+
+    def scroll(self, n: int, x: float | None = None, y: float | None = None) -> None:
+        """Scrolling is off."""
+        return
+
+    def type_text(self, text: str) -> None:
+        self.cmd("type " + text, timeout=max(30, len(text)))
+
+    def key(self, name: str) -> None:
+        self.cmd("key " + name)
+
+    def leave(self) -> None:
+        """Leave the current app and go to the iPhone Home Screen."""
+        self.key("command-h")
+
+    def shortcut(self, name: str) -> None:
+        self.key(name)
+
+    def open_app(self, name: str) -> None:
+        """Open an app from Spotlight. The hardware keyboard layout has to be US."""
+        title = (name or "").strip()
+        if not title:
+            raise MouseError("open needs an app name")
+        self.key("spotlight")
+        time.sleep(0.55)
+        self.type_text(title)
+        time.sleep(0.25)
+        self.key("enter")
+
+    def reacquire(self, grab: Callable[[], np.ndarray] | None = None) -> tuple[float, float] | None:
+        """Confirm the pointer near the last known spot, or home it if that fails."""
+        if self.touch_ready():
+            seen = self.confirm_pointer(self.mark or self.mouse_at or self.last)
+            if seen is not None:
+                return seen
+            pos = self.mark or self.last or (0.5, 0.5)
+            self.last = pos
+            self._set_lock(pos)
+            self._save_pos()
+            return pos
+        grab = grab or self._grab_phone
+        near = self.mark or self.last
+        if near is not None:
+            sign = 0.06 if near[0] < 0.5 else -0.06
+            seen = self._see(near, self.counts_for(sign, 0.0), grab, radius=0.18)
+            if seen is not None:
+                self._note_seen(seen)
+                self.last = seen
+                self._save_pos()
+                return seen
+        self.home()
+        time.sleep(0.2)
+        home = (self.cal.bx, self.cal.by)
+        seen = self._see(home, self.counts_for(0.08, 0.06), grab, radius=0.22)
+        if seen is not None:
+            self._note_seen(seen)
+            self.last = seen
+            self._save_pos()
+            return seen
+        self._set_lock(home)
+        return home
 
     def travel(self, dx: int, dy: int, pace: int | None = None) -> tuple[float, float]:
         """How far (screen fractions) a move of (dx, dy) counts takes the pointer."""
@@ -308,7 +709,7 @@ class PhoneMouse:
                 diff = int(cv2.blur(d, (5, 5)).max()) if d.size else 0
             else:
                 diff = 0
-            if diff > 25:
+            if diff > 8:
                 changed, still_since = True, now
             elif changed and now >= settle and now - still_since >= still:
                 return frames
@@ -336,14 +737,17 @@ class PhoneMouse:
             x0, x1 = max(0, int((near[0] - rad) * W)), min(W, int((near[0] + rad) * W))
             y0, y1 = max(0, int(near[1] * H - rad * W)), min(H, int(near[1] * H + rad * W))
 
-            def differs(f):
-                return float(cv2.absdiff(f[y0:y1, x0:x1], a[y0:y1, x0:x1]).mean()) if x1 > x0 and y1 > y0 else 0.0
+            def differs(f, other):
+                if x1 <= x0 or y1 <= y0:
+                    return 0
+                delta = cv2.absdiff(f[y0:y1, x0:x1], other[y0:y1, x0:x1]).max(axis=2)
+                return int(cv2.blur(delta, (5, 5)).max()) if delta.size else 0
 
             ranked, last = [], None
             for t, f in reversed(frames[:-1]):
-                if last is not None and float(cv2.absdiff(f[y0:y1, x0:x1], last[y0:y1, x0:x1]).mean()) < 0.3:
+                if last is not None and differs(f, last) < 6:
                     continue
-                if differs(f) >= 0.3:
+                if differs(f, a) >= 6:
                     ranked.append((t, f))
                     last = f
             due = self.lag - since + 0.06
@@ -391,7 +795,7 @@ class PhoneMouse:
         self.last = None
         say("Calibrating: keep the phone still and don't touch it (about 30 seconds).")
 
-        self.home()
+        self.home_pointer()
         time.sleep(SETTLE)
         H, W = grab().shape[:2]
         t0 = time.monotonic()
@@ -408,7 +812,7 @@ class PhoneMouse:
         if first is not None and first < len(moved) - 1:
             self.lag = min(1.2, max(0.08, frames[first][0] - 0.02))
         self.log(f"calibration: the mirror shows moves after about {self.lag:.2f} s")
-        self.home()
+        self.home_pointer()
         time.sleep(max(SETTLE, self.lag + 0.3))
         prev = grab()
         step = self.PACE
@@ -495,7 +899,7 @@ class PhoneMouse:
         alphas = []
         walk_pace = max(1, round(m_walk))
         for tx, ty in ((0.3, 0.6), (0.7, 0.6)):
-            self.home()
+            self.home_pointer()
             self.move_by(tx - self.cal.bx, ty - self.cal.by, pace=walk_pace)
             sign = 1 if tx < 0.5 else -1
             nudge = self.counts_for(sign * 0.06, 0)
@@ -526,7 +930,7 @@ class PhoneMouse:
 
         misses = []
         for tx, ty in ((0.3, 0.55), (0.7, 0.55), (0.3, 0.8), (0.7, 0.8)):
-            self.home()
+            self.home_pointer()
             self.move_by(tx - self.cal.bx, ty - self.cal.by)
             q = self._see((tx, ty), self.counts_for(0.06 if tx < 0.5 else -0.06, 0), grab, radius=0.18)
             if q is not None:
@@ -536,11 +940,19 @@ class PhoneMouse:
                 self.log(f"calibration check ({tx},{ty}): pointer not seen")
         miss = float(np.mean(misses)) if misses else cal.error
         self.cal.error = miss
+        frame = grab()
+        self.cal_size = (frame.shape[1], frame.shape[0])
+        self.cal_host = self.host()
         self.save_cal()
-        self.home()
+        self.home_pointer()
         say(f"Calibrated. Average miss {miss * 100:.1f}% of the screen. Saved {CAL_FILE}")
         return self.cal
 
     def save_cal(self) -> None:
+        payload = json.dumps(asdict(self.cal), indent=2)
         CAL_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CAL_FILE.write_text(json.dumps(asdict(self.cal), indent=2), encoding="utf-8")
+        CAL_FILE.write_text(payload, encoding="utf-8")
+        if self.cal_host and self.cal_size:
+            path = calibration_path(self.cal_host, self.cal_size[0], self.cal_size[1])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(payload, encoding="utf-8")

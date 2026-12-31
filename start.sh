@@ -42,7 +42,13 @@ if pgrep -x uxplay >/dev/null 2>&1; then
   echo "Close it and run this again to broadcast as '$AIRPLAY'."
 else
   echo "Starting AirPlay receiver as '$AIRPLAY'..."
-  uxplay -n "$AIRPLAY" -nh -p -vs "$SINK" >"${TMPDIR:-/tmp}/phoneagent-uxplay.log" 2>&1 &
+  FRAME_PORT="$(python3 -c 'import json; print(json.load(open("config.json", encoding="utf-8")).get("frame_port") or 5004)')"
+  FRAME_SRC="$(python3 -c 'import json; print(json.load(open("config.json", encoding="utf-8")).get("frame_source") or "rtp")')"
+  if [[ "$FRAME_SRC" == "window" ]]; then
+    uxplay -n "$AIRPLAY" -nh -p -vs "$SINK" >"${TMPDIR:-/tmp}/phoneagent-uxplay.log" 2>&1 &
+  else
+    uxplay -n "$AIRPLAY" -nh -p -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=${FRAME_PORT}" >"${TMPDIR:-/tmp}/phoneagent-uxplay.log" 2>&1 &
+  fi
 fi
 echo "On the iPhone: Control Center > Screen Mirroring > $AIRPLAY"
 

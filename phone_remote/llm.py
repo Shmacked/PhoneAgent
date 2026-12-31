@@ -15,27 +15,41 @@ import time
 import urllib.error
 import urllib.request
 from typing import Callable
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
 
 from .paths import REMOTE, load_config
+from .pointer import mark_pointer, pointer_mark, pointer_note
 
 SYSTEM = """You control an iPhone from a screenshot. Choose exactly one next action.
 Coordinates are fractions of the image: x=0 left, x=1 right, y=0 top, y=1 bottom.
 Reply with one JSON object and no other text.
 
 {"action":"tap","x":0.5,"y":0.2}
+{"action":"hold","x":0.5,"y":0.2}
 {"action":"drag","x0":0.5,"y0":0.8,"x1":0.5,"y1":0.3}
-{"action":"scroll","n":-3}
 {"action":"wait","seconds":1}
-{"action":"home"}
+{"action":"leave"}
+{"action":"open","name":"Settings"}
+{"action":"type","text":"hello"}
+{"action":"key","name":"enter"}
 {"action":"done","message":"what you finished"}
 {"action":"fail","message":"why the task cannot be done"}
 
-Negative scroll moves the page down. To type, tap the on-screen keys you can see.
-The round AssistiveTouch pointer is not a button. Finish with done as soon as the
-task is complete.
+To type, tap the field, then use type.
+The phone keyboard layout has to be US.
+leave exits the current app and goes to the Home Screen. Use leave when the
+task needs a different app, or when the current app is finished.
+open launches an app from Spotlight. Prefer open over hunting for an icon.
+Useful keys: enter, escape, tab, spotlight, switcher, copy, paste, cut, undo,
+redo, select-all, find, reload, screenshot.
+A ring marks the pointer and follows it as it moves. Its color is the inverse
+of the pixels under it, so it stays visible on ads and other busy screens.
+That ring is the pointer, not a button. Tap the center of the icon or control. Use hold
+to keep a finger down until the iPhone menu appears, such as the Home Screen
+app menu. Finish with done as soon as the task is complete.
 """
 
 _LOCAL_OPENAI = "http://127.0.0.1:1234/v1"
@@ -89,6 +103,17 @@ def parse_action(text: str) -> dict:
     op = str(data.get("action") or "").strip().lower()
     if op == "tap":
         return {"action": "tap", "x": _frac(data.get("x")), "y": _frac(data.get("y"))}
+    if op in ("hold", "longpress", "long-press"):
+        try:
+            seconds = float(data.get("seconds", 0.9))
+        except (TypeError, ValueError) as e:
+            raise ValueError("hold needs seconds") from e
+        return {
+            "action": "hold",
+            "x": _frac(data.get("x")),
+            "y": _frac(data.get("y")),
+            "seconds": max(0.45, min(2.5, seconds)),
+        }
     if op == "drag":
         return {
             "action": "drag",
@@ -97,20 +122,31 @@ def parse_action(text: str) -> dict:
             "x1": _frac(data.get("x1")),
             "y1": _frac(data.get("y1")),
         }
-    if op == "scroll":
-        try:
-            n = int(float(data.get("n")))
-        except (TypeError, ValueError) as e:
-            raise ValueError("scroll needs an integer n") from e
-        return {"action": "scroll", "n": max(-12, min(12, n))}
     if op == "wait":
         try:
             seconds = float(data.get("seconds", 1))
         except (TypeError, ValueError) as e:
             raise ValueError("wait needs seconds") from e
         return {"action": "wait", "seconds": max(0.0, min(15.0, seconds))}
-    if op == "home":
-        return {"action": "home"}
+    if op in ("leave", "home"):
+        return {"action": "leave"}
+    if op == "open":
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("open needs an app name")
+        return {"action": "open", "name": name[:80]}
+    if op == "type":
+        text = str(data.get("text") or "")
+        if not text:
+            raise ValueError("type needs text")
+        if len(text) > 500:
+            raise ValueError("type text is too long")
+        return {"action": "type", "text": text}
+    if op == "key":
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("key needs a name")
+        return {"action": "key", "name": name[:40]}
     if op in ("done", "fail"):
         message = str(data.get("message") or "").strip()[:500]
         if not message:
@@ -124,21 +160,30 @@ def execute(mouse, action: dict) -> str:
     if op == "tap":
         mouse.tap(action["x"], action["y"])
         return f"tapped {action['x']:.3f},{action['y']:.3f}"
+    if op == "hold":
+        mouse.tap(action["x"], action["y"], hold=action["seconds"])
+        return f"held {action['x']:.3f},{action['y']:.3f}"
     if op == "drag":
         mouse.drag(action["x0"], action["y0"], action["x1"], action["y1"])
         return (
             f"dragged {action['x0']:.3f},{action['y0']:.3f} -> "
             f"{action['x1']:.3f},{action['y1']:.3f}"
         )
-    if op == "scroll":
-        mouse.scroll(action["n"])
-        return f"scrolled {action['n']}"
     if op == "wait":
         time.sleep(action["seconds"])
         return f"waited {action['seconds']:.1f}s"
-    if op == "home":
-        mouse.home()
-        return "moved to the corner"
+    if op == "leave":
+        mouse.leave()
+        return "left the app"
+    if op == "open":
+        mouse.open_app(action["name"])
+        return "opened " + action["name"]
+    if op == "type":
+        mouse.type_text(action["text"])
+        return "typed"
+    if op == "key":
+        mouse.key(action["name"])
+        return f"pressed {action['name']}"
     raise ValueError(f"cannot execute {op}")
 
 
@@ -149,34 +194,50 @@ def run_task(
     *,
     complete: Callable[..., str] | None = None,
     max_steps: int | None = None,
+    settle: Callable[[], np.ndarray] | None = None,
 ) -> str:
     """See, ask the model, act, repeat. Returns the model's done/fail message."""
     instruction = (instruction or "").strip()
     if not instruction:
         raise LLMError("Tell the model what to do. Example: python -m phone_remote do open Clock")
     settings = llm_settings()
+    _require_model_allowed(settings)
+    status = getattr(mouse, "status", None)
+    if callable(status):
+        state = status()
+        if state != "connected":
+            raise LLMError(f"The phone is not connected ({state}).")
     steps = max_steps if max_steps is not None else settings["max_steps"]
+    previous_image = {"b64": ""}
     if complete is None:
         settings["model"] = _resolve_model(settings)
-        ask = lambda img, history, note: _complete(settings, instruction, img, history, note)
+        ask = lambda img, history, note: _complete(
+            settings, instruction, img, history, note, previous_image["b64"]
+        )
     else:
         ask = lambda img, history, note: complete(settings, instruction, img, history, note)
 
+    def shown_frame(img):
+        return mark_pointer(img, pointer_mark(mouse))
+
     history: list[str] = []
     errors = 0
+    last_action = None
+    repeated_still = 0
     print(f"llm task: {instruction}", flush=True)
     for step in range(1, steps + 1):
-        img = grab()
+        img = settle() if settle else grab()
         _save_shot(img)
-        note = ""
+        seen = pointer_mark(mouse)
+        note = pointer_note(seen)
         action = None
         for _try in range(2):
-            reply = ask(_png_b64(img), history, note)
+            reply = ask(_png_b64(shown_frame(img)), history, note)
             try:
                 action = parse_action(reply)
                 break
             except ValueError as e:
-                note = f"Rejected: {e}. Reply with one JSON object and nothing else."
+                note = pointer_note(seen) + f" Rejected: {e}. Reply with one JSON object and nothing else."
                 print(f"step {step}: {note}", flush=True)
         if action is None:
             return f"stopped: the model did not return a valid action on step {step}"
@@ -186,17 +247,31 @@ def run_task(
         if action["action"] == "fail":
             print(f"step {step}: fail — {action['message']}", flush=True)
             return f"could not do it: {action['message']}"
+        before = img
+        previous_image["b64"] = _png_b64(shown_frame(before))
         try:
             result = execute(mouse, action)
             errors = 0
         except Exception as e:
             result = f"error: {type(e).__name__}: {e}"
             errors += 1
-        line = f"{step}. {json.dumps(action, separators=(',', ':'))} -> {result}"
+        after = settle() if settle else grab()
+        changed = _frame_changed(before, after)
+        shown = dict(action)
+        if shown.get("action") == "type":
+            shown["text"] = f"{len(action['text'])} characters"
+        line = f"{step}. {json.dumps(shown, separators=(',', ':'))} -> {result}"
         history.append(line)
         print(line, flush=True)
         if errors >= 3:
             return f"stopped: {result}"
+        if last_action == action and not changed:
+            repeated_still += 1
+        else:
+            repeated_still = 0
+        last_action = action
+        if repeated_still >= 1:
+            return "stopped: the screen did not change after the same action twice"
     return f"stopped after {steps} steps"
 
 
@@ -215,11 +290,31 @@ def _resolve_model(settings: dict) -> str:
     return str(ids[0])
 
 
-def _complete(settings: dict, instruction: str, image_b64: str, history: list[str], note: str) -> str:
+def _require_model_allowed(settings: dict) -> None:
+    host = (urlparse(settings["base_url"]).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return
+    raw = load_config().get("llm") or {}
+    if raw.get("allow_remote") is True:
+        return
+    raise LLMError(
+        "This model is not on this PC. Set llm.allow_remote to true only if pictures may be sent there."
+    )
+
+
+def _frame_changed(before: np.ndarray, after: np.ndarray) -> bool:
+    if before.shape != after.shape:
+        return True
+    return float(cv2.absdiff(before, after).mean()) > 1.5
+
+
+def _complete(
+    settings: dict, instruction: str, image_b64: str, history: list[str], note: str, previous_b64: str = ""
+) -> str:
     user = _user_text(instruction, history, note)
     if settings["provider"] == "anthropic":
-        return _anthropic(settings, user, image_b64)
-    return _openai(settings, user, image_b64)
+        return _anthropic(settings, user, image_b64, previous_b64)
+    return _openai(settings, user, image_b64, previous_b64)
 
 
 def _user_text(instruction: str, history: list[str], note: str) -> str:
@@ -233,20 +328,20 @@ def _user_text(instruction: str, history: list[str], note: str) -> str:
     return "\n".join(lines)
 
 
-def _openai(settings: dict, user: str, image_b64: str) -> str:
+def _openai(settings: dict, user: str, image_b64: str, previous_b64: str = "") -> str:
+    content = [{"type": "text", "text": user}]
+    if previous_b64:
+        content.append({"type": "text", "text": "Previous frame:"})
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{previous_b64}"}})
+    content.append({"type": "text", "text": "Current frame:"})
+    content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}})
     payload = {
         "model": settings["model"],
         "temperature": 0,
         "max_tokens": 400,
         "messages": [
             {"role": "system", "content": SYSTEM},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
-                ],
-            },
+            {"role": "user", "content": content},
         ],
     }
     data = _request(
@@ -265,7 +360,24 @@ def _openai(settings: dict, user: str, image_b64: str) -> str:
     return str(content or "")
 
 
-def _anthropic(settings: dict, user: str, image_b64: str) -> str:
+def _anthropic_content(user: str, image_b64: str, previous_b64: str) -> list[dict]:
+    content: list[dict] = []
+    if previous_b64:
+        content.append({"type": "text", "text": "Previous frame:"})
+        content.append({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": previous_b64},
+        })
+    content.append({"type": "text", "text": "Current frame:"})
+    content.append({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": image_b64},
+    })
+    content.append({"type": "text", "text": user})
+    return content
+
+
+def _anthropic(settings: dict, user: str, image_b64: str, previous_b64: str = "") -> str:
     if not settings["api_key"]:
         raise LLMError("Set PHONEAGENT_LLM_API_KEY, or llm.api_key, for Anthropic.")
     base = settings["base_url"]
@@ -283,13 +395,7 @@ def _anthropic(settings: dict, user: str, image_b64: str) -> str:
         "messages": [
             {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": "image/png", "data": image_b64},
-                    },
-                    {"type": "text", "text": user},
-                ],
+                "content": _anthropic_content(user, image_b64, previous_b64),
             }
         ],
     }

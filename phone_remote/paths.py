@@ -18,6 +18,11 @@ DEFAULTS = {
     "videosink": "",
     "mouse_host": "127.0.0.1",
     "mouse_port": 7777,
+    "frame_port": 5004,
+    "frame_source": "memory",
+    "frame_buffer": "",
+    "receiver_exe": "",
+    "control_port": 8765,
     "phone_aspect": 2.168,
     "gain": [0.93, 0.925],
     "llm": {
@@ -27,6 +32,7 @@ DEFAULTS = {
         "model": "",
         "max_steps": 12,
         "timeout": 120,
+        "allow_remote": False,
     },
 }
 

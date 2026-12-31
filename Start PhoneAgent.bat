@@ -1,4 +1,7 @@
 @echo off
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"
-pause
+if exist ".venv\Scripts\python.exe" (
+  start "" ".venv\Scripts\pythonw.exe" -m phone_remote tray
+) else (
+  start "" pyw -3 -m phone_remote tray
+)
