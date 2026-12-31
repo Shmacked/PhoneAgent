@@ -4,13 +4,15 @@ __pycache__/
 *.egg-info/
 .deps-ok
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Live agent bus and captured frames
+# Runtime captures, logs, calibration cache, and phone screenshots
+data/*
+!data/mouse.json
+!data/remote/
 data/remote/*
 !data/remote/.gitkeep
-data/*.log
-data/*.png
-data/pointer.json
 
 # Bluetooth attach / firmware cache (created at runtime)
 mouse/attach-out.txt
@@ -22,4 +24,14 @@ mouse/state.json
 mouse/firmware/
 mouse/*.bak
 
+# Local secrets and editor state
+.env
+.env.*
+*.pem
+PhoneAgent.code-workspace
+
+# Local plugin install stamp
+plugin/root.txt
+
 build_uxplay.log
+third_party/uxplay/build/
